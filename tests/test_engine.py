@@ -360,7 +360,7 @@ def test_language_folder_without_configs():
     files and no configs/ subfolder; OCR must still return words."""
     import shutil
 
-    system = ocr._system_tessdata_dir()
+    system = ocr.system_tessdata_dir()
     folder = Path(tempfile.mkdtemp(prefix="paraq_tessdata_"))
     for lang in ("rus", "eng"):
         shutil.copyfile(Path(system) / f"{lang}.traineddata", folder / f"{lang}.traineddata")

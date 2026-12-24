@@ -1,8 +1,9 @@
 # Paraq
 
 Local OCR, column-aware reading and offline English translation for PDFs and scans
-in Russian, Kazakh, English and Turkish, for macOS and Windows. Everything runs on
-the computer; nothing is uploaded anywhere.
+in Russian, Kazakh, English and Turkish, with more than 100 other OCR languages to
+download when needed, for macOS and Windows. Everything runs on the computer; nothing is
+uploaded anywhere.
 
 *Paraq* (парақ) is Kazakh for "page".
 
@@ -11,7 +12,8 @@ the computer; nothing is uploaded anywhere.
 - **Takes PDFs and scans** (PDF, PNG, JPEG, TIFF incl. multi-page, BMP, WebP). Several
   images can be combined into one document.
 - **OCR with Tesseract** in Russian, Kazakh, English and Turkish, several pages in
-  parallel. The result is a searchable PDF saved next to the original as
+  parallel; Ukrainian, Persian, Polish, Chinese and the rest of Tesseract's languages are
+  added with a few clicks (*Tools > OCR Languages*). The result is a searchable PDF saved next to the original as
   `name_ocr.pdf`: the original page images stay untouched and an invisible text layer
   is added, so it also works in Preview, Acrobat and Spotlight.
 - **Repairs damaged text layers.** Each page's existing text is checked for mojibake,
@@ -109,7 +111,7 @@ Faster but slightly less accurate OCR: `TESSDATA=fast bash build_mac.sh`.
 2. **Run OCR.** Tick the languages that actually occur in the document and pick the
    main one; fewer languages is faster and more accurate. "Only pages with no text
    layer or a damaged one" is the default; "Re-OCR every page" replaces a text layer
-   that looks fine but is wrong.
+   that looks fine but is wrong. **Add Languages…** opens the list of all others.
 3. **Read, select, copy.** Drag to select; the selection stays in its column.
    Double-click selects a word, ⌘A the whole page, right-click > *Select This
    Column*. *View > Show Detected Columns* (⌘L) draws the columns with their reading
@@ -170,6 +172,27 @@ model beat the general Gemma 3 27B at translation. One independent evaluation
 texts it is worth comparing both on a page (switch the model, then *Translate This
 Page*; each model's translations are kept separately).
 
+## More OCR languages
+
+*Tools > OCR Languages* (also *Add Languages…* in the Run OCR window) lists every official
+Tesseract language with its download size. Tick what you need, press **Download**; after
+that it works without internet. Files go into Paraq's own folder, so no administrator
+rights are needed, and each one is checked against its checksum.
+
+- **Most accurate / Faster and smaller** chooses between Tesseract's two collections. To
+  change a language that is already installed, switch the setting and tick it again.
+- **Add From File…** takes a `.traineddata` file from elsewhere, for example one trained
+  for an old orthography. Paraq first checks that Tesseract can load it.
+- **Whole scripts** (Cyrillic, Arabic, Fraktur...) read every language written in that
+  script, for documents that mix several. They are larger.
+- **Right-to-left text** (Arabic, Persian, Hebrew, Uyghur...) is selected and copied in
+  reading order, and columns are read from right to left. Chinese, Japanese and Thai are
+  joined without spaces.
+- The **Russian dictionary clean-up** is left out for documents in other Cyrillic
+  languages, whose words it would "correct" into Russian ones.
+- **Translating** from a language you added: pick it under *From:* above the translation.
+  Auto-detect knows Russian, Kazakh, Ukrainian and Turkish.
+
 ## OCR accuracy on old books
 
 Tested on a 638-page scan of *История Казахской ССР* (1957). The share of words with an
@@ -216,9 +239,9 @@ patches; and text inside photos or maps is only replaced when OCR read it as wor
 - **Licences.** NLLB-200: CC BY-NC 4.0 (non-commercial use). TranslateGemma: Google's
   Gemma terms of use.
 - **OCR quality** depends on the scan. Tesseract reads clean print well and struggles
-  with faint, warped or very small type. Pre-1918 Russian orthography needs extra
-  language data: put any additional `.traineddata` file into the folder opened by
-  *Tools > Open OCR Language Folder* and it appears in the Run OCR dialog.
+  with faint, warped or very small type. Neither the official Russian file nor the one for
+  the whole Cyrillic script knows the letter ѣ, so pre-1918 Russian needs a specially
+  trained file (*Tools > OCR Languages > Add From File…*).
 - **A page with garbled *visible* text** (a born-digital PDF with a broken font map)
   is replaced by a picture of itself before OCR, so its file size grows.
 - **Column detection** is geometric. Dense newspaper pages with irregular layouts can
@@ -241,6 +264,8 @@ patches; and text inside photos or maps is only replaced when OCR read it as wor
 ```bash
 .venv/bin/python -m paraq.ocr scan.pdf                 # writes scan_ocr.pdf
 .venv/bin/python -m paraq.ocr scan.pdf out.pdf --langs rus+kaz --force
+.venv/bin/python -m paraq.tessdata --list               # all OCR languages, * = installed
+.venv/bin/python -m paraq.tessdata --download ukr,pol   # add --fast for the smaller files
 .venv/bin/python -m paraq.translate --download nllb-600M --test
 ```
 
@@ -252,6 +277,7 @@ from `%LOCALAPPDATA%\Programs\Paraq\app`.
 ```bash
 .venv/bin/pip install numpy
 .venv/bin/python tests/test_engine.py                 # OCR, columns, damaged layers, skew
+.venv/bin/python tests/test_languages.py              # language downloads, other scripts (no internet needed)
 .venv/bin/python tests/test_translate_mechanics.py    # translation path with a tiny stand-in model
 ```
 
@@ -263,11 +289,15 @@ Linux; on a Mac, change the two font paths at the top of `tests/make_samples.py`
 | File | Purpose |
 |---|---|
 | `paraq/ocr.py` | page analysis, Tesseract, writing the searchable PDF |
+| `paraq/tessdata.py` | downloads, adds and removes OCR languages |
+| `paraq/languages.py` | the list of languages (`resources/ocr_languages.json`) |
+| `paraq/scripts.py` | writing systems: letters, spacing, right-to-left order |
 | `paraq/textquality.py` | detects damaged text layers |
 | `paraq/layout.py` | skew, columns, lines, paragraphs, selection |
 | `paraq/translate.py` | language detection, sentence splitting, NLLB, cache |
 | `paraq/export.py` | Word and text export |
 | `paraq/ui/` | window, PDF view, background jobs, dialogs |
 
-Bundled font: DejaVu Sans (free licence, see dejavu-fonts.github.io), used only for
-the invisible text layer.
+Bundled fonts for the invisible text layer: DejaVu Sans (free licence, see
+dejavu-fonts.github.io), and Paraq Blank, an empty shape for every character, for scripts
+DejaVu lacks (made by `tools/make_blank_font.py`).

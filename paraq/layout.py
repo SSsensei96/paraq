@@ -22,6 +22,9 @@ the lines to its right start at a common left edge. That is what tells a column
 gap from the white "rivers" that open up inside justified text.
 
 Reading order is: bands top to bottom, columns left to right inside a band.
+
+Pages in Arabic, Persian, Hebrew ... are read from right to left. There u is mirrored,
+so that it still grows in reading direction and everything above holds unchanged.
 """
 
 from __future__ import annotations
@@ -31,11 +34,13 @@ import re
 from dataclasses import dataclass, field
 from statistics import median
 
+from .scripts import has_rtl, is_rtl, needs_space
+
 # A selection position: (block index, line index, word index, character offset).
 Pos = tuple[int, int, int, int]
 
 MAX_DEPTH = 3
-SENTENCE_END = ".?!:…»”\")"
+SENTENCE_END = ".?!:…»”\")؟۔।。！？"
 HYPHENS = "-‐‑¬"
 
 
@@ -90,14 +95,47 @@ class _Box:
 
 
 class Line(_Box):
-    def __init__(self, words: list[Word]):
-        self.words = sorted(words, key=lambda w: w.u0)
+    def __init__(self, words: list[Word], rtl: bool = False):
+        self.words = _reading_order(sorted(words, key=lambda w: w.u0), rtl)
         self._fit(self.words)
         self.size = median(w.h for w in self.words)
 
     @property
     def text(self) -> str:
-        return " ".join(w.text for w in self.words)
+        return words_text(self.words)
+
+
+def _reading_order(words: list[Word], rtl: bool) -> list[Word]:
+    """Words of a line sorted along the page's reading direction -> the order they are read in.
+
+    A phrase in the other direction (a Latin title in Persian text, an Arabic quotation in
+    English) is read the other way round as a whole.
+    """
+    if not rtl and not any(has_rtl(w.text) for w in words):
+        return words
+    out: list[Word] = []
+    phrase: list[Word] = []
+    for w in words:
+        letters = [c for c in w.text if c.isalpha()]
+        against = bool(letters) and is_rtl(letters[0]) != rtl
+        if against:
+            phrase.append(w)
+            continue
+        out.extend(reversed(phrase))
+        phrase = []
+        out.append(w)
+    return out + phrase[::-1]
+
+
+def space_between(a: Word, b: Word) -> str:
+    """What separates two neighbouring words of a line in running text: a space or nothing."""
+    gap = max(b.x0 - a.x1, a.x0 - b.x1)
+    return " " if needs_space(a.text, b.text, gap > 0.5 * min(a.h, b.h)) else ""
+
+
+def words_text(words: list[Word]) -> str:
+    """The words of one line as running text."""
+    return "".join((space_between(words[i - 1], w) if i else "") + w.text for i, w in enumerate(words))
 
 
 class Block(_Box):
@@ -130,6 +168,7 @@ class PageLayout:
     width: float = 0.0
     height: float = 0.0
     skew: float = 0.0  # slope dy/dx of the text lines
+    rtl: bool = False  # read from right to left (u is mirrored)
 
     @property
     def n_columns(self) -> int:
@@ -140,7 +179,8 @@ class PageLayout:
         return not self.blocks
 
     def to_uv(self, x: float, y: float) -> tuple[float, float]:
-        return x + self.skew * y, y - self.skew * x
+        u = x + self.skew * y
+        return -u if self.rtl else u, y - self.skew * x
 
     # ---------------------------------------------------------------- text
     def paragraphs(self) -> list[Paragraph]:
@@ -213,6 +253,10 @@ class PageLayout:
             return (b, li, 0, 0)
         if u >= line.u1:
             return (b, li, len(line.words) - 1, len(line.words[-1].text))
+        if self.rtl or any(has_rtl(w.text) for w in line.words):
+            # Phrases in the other direction: the words need not be in order along the line.
+            wi = min(range(len(line.words)), key=lambda i: max(line.words[i].u0 - u, 0.0, u - line.words[i].u1))
+            return (b, li, wi, self._char_at(line.words[wi], u))
         for wi, w in enumerate(line.words):
             if u < w.u0:  # in the gap before this word
                 prev = line.words[wi - 1]
@@ -220,12 +264,16 @@ class PageLayout:
                     return (b, li, wi - 1, len(prev.text))
                 return (b, li, wi, 0)
             if u <= w.u1:
-                # Same relative position inside the word on the page as in deskewed space.
-                px = w.x0 + (u - w.u0) / max(w.u1 - w.u0, 1e-6) * (w.x1 - w.x0)
-                edges = w.char_edges()
-                ci = min(range(len(edges)), key=lambda i: abs(edges[i] - px))
-                return (b, li, wi, ci)
+                return (b, li, wi, self._char_at(w, u))
         return (b, li, len(line.words) - 1, len(line.words[-1].text))
+
+    def _char_at(self, w: Word, u: float) -> int:
+        """Character boundary of a word nearest to u."""
+        # Same relative position inside the word on the page as in deskewed space.
+        part = min(max((u - w.u0) / max(w.u1 - w.u0, 1e-6), 0.0), 1.0)
+        px = w.x1 - part * (w.x1 - w.x0) if self.rtl else w.x0 + part * (w.x1 - w.x0)
+        edges = w.char_edges()
+        return min(range(len(edges)), key=lambda i: abs(edges[i] - px))
 
     def word_at(self, x: float, y: float) -> tuple[Pos, Pos] | None:
         u, v = self.to_uv(x, y)
@@ -262,6 +310,9 @@ class PageLayout:
         """Highlight rectangles (page coordinates) for the text between two positions."""
         rects = []
         for _bi, line, w0, c0, w1, c1 in self._iter_selection(a, b):
+            if self.rtl or any(has_rtl(w.text) for w in line.words):
+                rects.extend(self._word_bands(line, w0, c0, w1, c1))
+                continue
             xa = line.words[w0].char_edges()[c0]
             xb = line.words[w1].char_edges()[c1]
             if xb <= xa:
@@ -281,22 +332,41 @@ class PageLayout:
                     rects.append((left, cy - half, right, cy + half))
         return rects
 
+    def _word_bands(self, line: Line, w0: int, c0: int, w1: int, c1: int):
+        """One rectangle per selected word, reaching to the next word (lines with right-to-left text)."""
+        half = (line.v1 - line.v0) / 2
+        mid_v = (line.v0 + line.v1) / 2
+        for wi in range(w0, w1 + 1):
+            w = line.words[wi]
+            edges = w.char_edges()
+            ends = [edges[c0] if wi == w0 else edges[0], edges[c1] if wi == w1 else edges[-1]]
+            left, right = min(ends), max(ends)
+            if wi < w1:  # close the gap to the next selected word
+                n = line.words[wi + 1]
+                if 0 <= n.x0 - w.x1 < 2 * line.size:
+                    right = n.x0
+                elif 0 <= w.x0 - n.x1 < 2 * line.size:
+                    left = n.x1
+            if right > left:
+                cy = mid_v + self.skew * (left + right) / 2
+                yield left, cy - half, right, cy + half
+
     def selection_text(self, a: Pos, b: Pos, reflow: bool = True) -> str:
         blocks: list[list[str]] = []
         last_block = None
         for bi, line, w0, c0, w1, c1 in self._iter_selection(a, b):
-            parts = []
+            text = ""
             for wi in range(w0, w1 + 1):
                 t = line.words[wi].text
                 lo = c0 if wi == w0 else 0
                 hi = c1 if wi == w1 else len(t)
                 if t[lo:hi]:
-                    parts.append(t[lo:hi])
+                    text += (space_between(line.words[wi - 1], line.words[wi]) if text else "") + t[lo:hi]
             if bi != last_block:
                 blocks.append([])
                 last_block = bi
-            if parts:
-                blocks[-1].append(" ".join(parts))
+            if text:
+                blocks[-1].append(text)
         if reflow:
             return "\n\n".join(join_lines(ls) for ls in blocks if ls)
         return "\n\n".join("\n".join(ls) for ls in blocks if ls)
@@ -321,7 +391,7 @@ def join_lines(lines: list[str]) -> str:
             else:
                 out += ln  # a compound: keep the hyphen, no space
         else:
-            out += " " + ln
+            out += (" " if needs_space(out, ln) else "") + ln
     return out
 
 
@@ -394,7 +464,7 @@ def join_words(lines: list[Line]) -> tuple[str, list[tuple[Word, int, int]]]:
             elif hyphen_end:
                 start = len(text)  # a compound: keep the hyphen, no space
             else:
-                text += " "
+                text += space_between(line.words[wi - 1], w) if wi else (" " if needs_space(text, t) else "")
                 start = len(text)
             text += t
             spans.append((w, start, start + len(t)))
@@ -409,7 +479,11 @@ def word_rects(words: list[Word], skew: float = 0.0) -> list[tuple[float, float,
         if i + 1 < len(words):
             n = words[i + 1]
             same_line = abs(n.cv - w.cv) < 0.5 * max(w.h, n.h) and n.u0 >= w.u0
-            if same_line and n.x0 - w.x1 < 3 * w.h:
+            if same_line and n.x1 <= w.x0 + 0.1 * w.h:  # right to left: the next word is on the left
+                if w.x0 - n.x1 < 3 * w.h:
+                    rects.append((n.x1, w.y0, w.x1, w.y1))
+                    continue
+            elif same_line and n.x0 - w.x1 < 3 * w.h:
                 right = n.x0
         rects.append((w.x0, w.y0, right, w.y1))
     return rects
@@ -764,7 +838,7 @@ def _segment(words: list[Word], med_h: float, min_gutter: float, depth: int, kin
     return out
 
 
-def _make_lines(words: list[Word]) -> list[Line]:
+def _make_lines(words: list[Word], rtl: bool = False) -> list[Line]:
     lines: list[list[Word]] = []
     boxes: list[list[float]] = []  # running [v0, v1] of each line
     for w in sorted(words, key=lambda w: (w.cv, w.u0)):
@@ -782,7 +856,7 @@ def _make_lines(words: list[Word]) -> list[Line]:
         if not placed:
             lines.append([w])
             boxes.append([w.v0, w.v1])
-    result = [Line(ws) for ws in lines]
+    result = [Line(ws, rtl) for ws in lines]
     result.sort(key=lambda l: ((l.v0 + l.v1) / 2, l.u0))
     return result
 
@@ -802,18 +876,20 @@ def analyze(words: list[Word], width: float, height: float) -> PageLayout:
     if not words:
         return PageLayout([], width, height)
     skew = estimate_skew(words, med_h)
+    letters = [c for w in words for c in w.text if c.isalpha()]
+    rtl = sum(map(is_rtl, letters)) > 0.5 * len(letters)
     for w in words:
         # Shear the word about its own centre so that its size is unchanged.
         cx, cy = (w.x0 + w.x1) / 2, (w.y0 + w.y1) / 2
         du, dv = skew * cy, -skew * cx
-        w.u0, w.u1 = w.x0 + du, w.x1 + du
+        w.u0, w.u1 = (-w.x1 - du, -w.x0 - du) if rtl else (w.x0 + du, w.x1 + du)
         w.v0, w.v1 = w.y0 + dv, w.y1 + dv
     min_gutter = 0.8 * med_h
     blocks = [
-        Block(_make_lines(group), kind, ncols)
+        Block(_make_lines(group, rtl), kind, ncols)
         for group, kind, ncols in _segment(words, med_h, min_gutter, 0, "full")
     ]
-    return PageLayout(blocks, width, height, skew)
+    return PageLayout(blocks, width, height, skew, rtl)
 
 
 _ws = re.compile(r"\s+")

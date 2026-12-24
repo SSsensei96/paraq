@@ -55,6 +55,7 @@ def resource_path(rel: str) -> Path:
 
 
 FONT_PATH = resource_path("fonts/DejaVuSans.ttf")
+BLANK_FONT_PATH = resource_path("fonts/ParaqBlank.ttf")  # see tools/make_blank_font.py
 
 
 class Settings:

@@ -26,8 +26,9 @@ from statistics import median
 import pymupdf
 
 from .config import resource_path
-from .layout import Line, PageLayout, Paragraph, Word
+from .layout import Line, PageLayout, Paragraph, Word, words_text
 from .pdfutil import FITZ_LOCK, page_layout
+from .scripts import is_letter, main_script
 from .translate import paragraph_language
 
 # DejaVu Serif Condensed with ligatures switched off, so "ff"/"fi" copy and search as letters
@@ -52,8 +53,13 @@ class Item:
 # reading the page
 # ---------------------------------------------------------------------------
 
+def _gap(a: Word, b: Word) -> float:
+    """White space between two neighbouring words, whichever of them is on the left."""
+    return b.x0 - a.x1 if b.x0 >= a.x0 else a.x0 - b.x1
+
+
 def _gaps(words: list[Word]) -> list[float]:
-    return [b.x0 - a.x1 for a, b in zip(words, words[1:])]
+    return [_gap(a, b) for a, b in zip(words, words[1:])]
 
 
 def is_tabular_line(line: Line) -> bool:
@@ -104,7 +110,7 @@ def split_runs(line: Line) -> list[list[Word]]:
     runs: list[list[Word]] = [[line.words[0]]]
     limit = 1.2 * line.size
     for prev, w in zip(line.words, line.words[1:]):
-        if w.x0 - prev.x1 > limit:
+        if _gap(prev, w) > limit:
             runs.append([w])
         else:
             runs[-1].append(w)
@@ -113,9 +119,11 @@ def split_runs(line: Line) -> list[list[Word]]:
 
 def looks_like_text(s: str) -> bool:
     """Real words rather than OCR noise from a photo or a map."""
-    letters = sum(c.isalpha() for c in s)
+    letters = sum(is_letter(c) for c in s)
     if letters < 2 or letters < 0.5 * len(s.replace(" ", "")):
         return False
+    if main_script(s) not in ("Cyrl", "Latn"):
+        return True
     vowels = set("аеёиоуыэюяәөұүіaeiouıöü")
     return any(len(w) >= 3 and set(w.lower()) & vowels for w in re.findall(r"[^\W\d_]+", s))
 
@@ -251,7 +259,7 @@ def plan_page(page: pymupdf.Page, entries: list[dict], translate_runs=None, sour
         for line in lines:
             line_runs = split_runs(line)
             for words in line_runs:
-                text = " ".join(w.text for w in words)
+                text = words_text(words)
                 lang = paragraph_language(text, source)
                 if lang and looks_like_text(text):
                     x0, x1 = min(w.x0 for w in words), max(w.x1 for w in words)

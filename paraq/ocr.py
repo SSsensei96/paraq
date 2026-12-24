@@ -11,10 +11,12 @@ import csv
 import io
 import logging
 import os
+import re
 import shutil
 import subprocess
 import sys
 import threading
+import unicodedata
 from collections import defaultdict
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import dataclass
@@ -23,9 +25,11 @@ from statistics import median
 
 import pymupdf
 
-from .config import CORE_LANGS, FONT_PATH, data_dir, resource_path
+from .config import BLANK_FONT_PATH, FONT_PATH, data_dir, resource_path
+from .languages import catalog, language_name, language_script
 from .layout import page_skew
 from .pdfutil import FITZ_LOCK, PDF_EXT, _TEXT_FLAGS, open_as_pdf
+from .scripts import is_letter, needs_space, swap_direction
 from .textquality import assess
 
 OCR_SUFFIX = "_ocr"
@@ -219,19 +223,23 @@ def pick_tessdata(langs: list[str]) -> Path | None:
     avail = available_languages()
     missing = [l for l in langs if l not in avail]
     if missing:
-        names = ", ".join(CORE_LANGS.get(m, m) for m in missing)
-        how = "    brew install tesseract-lang\n\n" if sys.platform == "darwin" else ""
+        official = all(m in catalog() for m in missing)
         raise OcrError(
-            f"Language data missing for: {names}.\n\n"
-            + (f"Install all Tesseract languages with:\n\n{how}or copy" if how else "Copy")
-            + f" the .traineddata files (from github.com/tesseract-ocr/tessdata_best) into:\n{user_tessdata_dir()}"
+            f"OCR language not installed: {', '.join(language_name(m) for m in missing)}.\n\n"
+            + (
+                "Download it in Tools > OCR Languages, or in a terminal with:\n"
+                f"python -m paraq.tessdata --download {','.join(missing)}"
+                if official
+                else "Tesseract's official collection does not have it. If you have its .traineddata file, "
+                "add it with Tools > OCR Languages > Add From File."
+            )
         )
     dirs = {avail[l] for l in langs}
     if len(dirs) == 1:
         return dirs.pop()
     # Languages are spread over several folders: gather them in the user folder.
     target = user_tessdata_dir()
-    default_dir = _system_tessdata_dir()
+    default_dir = system_tessdata_dir()
     for l in langs:
         src_dir = avail[l] if avail[l] is not None else default_dir
         if src_dir is None:
@@ -244,10 +252,20 @@ def pick_tessdata(langs: list[str]) -> Path | None:
     return target
 
 
-def _system_tessdata_dir() -> Path | None:
+_system_dirs: dict[str, Path | None] = {}  # tesseract program -> its language folder
+
+
+def system_tessdata_dir() -> Path | None:
+    """The language folder of the Tesseract installation."""
     tess = find_tesseract()
     if not tess:
         return None
+    if tess not in _system_dirs:
+        _system_dirs[tess] = _ask_tessdata_dir(tess)
+    return _system_dirs[tess]
+
+
+def _ask_tessdata_dir(tess: str) -> Path | None:
     try:
         res = _run([tess, "--list-langs"], timeout=20)
         first = res.stdout.decode("utf-8", "replace").splitlines()[0]
@@ -487,6 +505,12 @@ def rescue_missed_text(image: bytes, words: list[TessWord], langs: list[str], te
     return kept + rescued
 
 
+def _has_foreign_letters(words: list[TessWord]) -> bool:
+    """More than a stray share of letters like і, ї, ў, ө, ј: a page in another Cyrillic language."""
+    text = "".join(w.text for w in words)
+    return len(_NOT_RUSSIAN.findall(text)) > 0.015 * max(1, sum(c.isalpha() for c in text))
+
+
 def _russian_lines(words: list[TessWord]) -> list[list[TessWord]] | None:
     """The page's words as lines in reading order, if the page is in Russian."""
     from .translate import detect_language
@@ -499,7 +523,25 @@ def _russian_lines(words: list[TessWord]) -> list[list[TessWord]] | None:
     return [sorted(ws, key=lambda w: w.x0) for _k, ws in sorted(lines.items(), key=lambda kv: kv[0])]
 
 
-def postprocess_pages(pages: dict[int, list[TessWord]]) -> int:
+_NOT_RUSSIAN = re.compile(r"(?![а-яё])[\u0430-\u052f]")  # lowercase Cyrillic letters Russian does not have
+
+
+def _other_cyrillic(langs: list[str]) -> list[str]:
+    return [l for l in langs if l not in ("rus", "kaz") and language_script(l) == "Cyrl"]
+
+
+def dictionary_applies(langs: list[str]) -> bool:
+    """May the Russian dictionary correct a document read with these languages?
+
+    Not when it is in another Cyrillic language: Bulgarian "пазара" would become "назара".
+    Pages in Bulgarian cannot be told from Russian ones by their letters, so choosing
+    Bulgarian switches the dictionary off altogether.
+    """
+    others = [l for l in _other_cyrillic(langs) if l != "Cyrillic"]
+    return "bul" not in langs and ("rus" in langs or not others)
+
+
+def postprocess_pages(pages: dict[int, list[TessWord]], langs: list[str] | None = None) -> int:
     """Dictionary clean-up of all Russian pages of a document (see ocrfix).
 
     Done once all pages are read: a word the dictionary does not know but that is spelled
@@ -510,8 +552,11 @@ def postprocess_pages(pages: dict[int, list[TessWord]]) -> int:
 
     from . import ocrfix
 
-    if not ocrfix.available():
+    langs = langs or []
+    if not dictionary_applies(langs) or not ocrfix.available():
         return 0
+    if _other_cyrillic(langs):
+        pages = {i: ws for i, ws in pages.items() if not _has_foreign_letters(ws)}
     per_page = {i: _russian_lines(ws) for i, ws in pages.items()}
     counts = Counter(w for lines in per_page.values() if lines for w in ocrfix.unknown_words(lines))
     protected = frozenset(w for w, n in counts.items() if n >= 3)
@@ -550,8 +595,10 @@ def _scan_image(page: pymupdf.Page):
 
 
 def analyze_page(page: pymupdf.Page) -> PageInfo:
+    from .tessdata import installed_scripts
+
     text = page.get_text("text", flags=_TEXT_FLAGS)
-    q = assess(text)
+    q = assess(text, scripts=installed_scripts())
     scan = _scan_image(page) > 0
     status, reason = q.status, q.reason
     if status == "good" and scan and q.chars < 120:
@@ -702,8 +749,23 @@ def _prepare_page(doc: pymupdf.Document, index: int, info: PageInfo, dpi: int) -
         _rasterize(doc, index, _ocr_zoom(page, dpi))
 
 
-def _clean_word(text: str, font: pymupdf.Font) -> str:
-    return "".join(c for c in text if c >= " " and font.has_glyph(ord(c)))
+_blank_font: pymupdf.Font | None = None
+
+
+def _clean_word(text: str, font: pymupdf.Font) -> tuple[str, pymupdf.Font]:
+    """The word without control characters, and the font to write it in.
+
+    DejaVu Sans has no Chinese, Hindi, Thai ... letters. Words with such letters get a font
+    that has an empty shape for every character: the text layer is invisible anyway.
+    """
+    global _blank_font
+    # Direction marks and the like go; the joiners of Persian and Hindi (U+200C, U+200D) are spelling.
+    text = "".join(c for c in text if c in "\u00ad\u200c\u200d" or unicodedata.category(c) not in ("Cc", "Cf", "Co", "Cs", "Cn"))
+    if all(font.has_glyph(ord(c)) for c in text):
+        return text, font
+    if _blank_font is None:
+        _blank_font = pymupdf.Font(fontfile=str(BLANK_FONT_PATH))
+    return "".join(c for c in text if _blank_font.has_glyph(ord(c))), _blank_font
 
 
 def write_text_layer(page: pymupdf.Page, words: list[TessWord], zoom: float, font: pymupdf.Font) -> int:
@@ -714,7 +776,7 @@ def write_text_layer(page: pymupdf.Page, words: list[TessWord], zoom: float, fon
     page_h = page.rect.height
     lines: dict[tuple, list[TessWord]] = defaultdict(list)
     for w in words:
-        if w.conf < 20 and not any(c.isalnum() for c in w.text):
+        if w.conf < 20 and not any(c.isalnum() or is_letter(c) for c in w.text):
             continue  # specks and rules read as punctuation
         if (w.y1 - w.y0) / zoom > 0.25 * page_h:
             continue
@@ -762,21 +824,23 @@ def write_text_layer(page: pymupdf.Page, words: list[TessWord], zoom: float, fon
         fs = h / span
         mid0 = mid[key]
         for i, w in enumerate(ws):
-            text = _clean_word(w.text, font)
+            text, face = _clean_word(w.text, font)
             if not text:
                 continue
-            natural = font.text_length(text, fontsize=fs)
+            natural = face.text_length(text, fontsize=fs)
             width = (w.x1 - w.x0) / zoom
             if natural <= 0 or width <= 0:
                 continue
             center = (mid0 + skew * (w.x0 + w.x1) / 2) / zoom
             base = oy + center + h / 2 + font.descender * fs
             pt = pymupdf.Point(ox + w.x0 / zoom, base)
+            nxt = ws[i + 1] if i < len(ws) - 1 else None
+            space = nxt is not None and needs_space(w.text, nxt.text, (nxt.x0 - w.x1) / zoom > 0.5 * h)
             shape.insert_text(
                 pt,
-                text + (" " if i < len(ws) - 1 else ""),
-                fontname="ParaqOCR",
-                fontfile=str(FONT_PATH),
+                swap_direction(text) + (" " if space else ""),
+                fontname="ParaqOCR" if face is font else "ParaqBlank",
+                fontfile=str(FONT_PATH if face is font else BLANK_FONT_PATH),
                 fontsize=fs,
                 render_mode=3,
                 morph=(pt, pymupdf.Matrix(width / natural, 1)),
@@ -958,7 +1022,7 @@ def process_document(
             if progress:
                 progress("Checking spelling", total, total)
             try:
-                fixed[0] = postprocess_pages({i: ws for i, (_z, ws) in results.items()})
+                fixed[0] = postprocess_pages({i: ws for i, (_z, ws) in results.items()}, langs)
             except Exception:  # noqa: BLE001 - a clean-up problem must never lose the text
                 log.exception("OCR clean-up failed")
         with FITZ_LOCK:

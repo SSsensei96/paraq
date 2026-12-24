@@ -38,6 +38,7 @@ from ..config import Settings
 from ..config import data_dir
 from ..ocr import INSTALL_HINT, available_languages, find_tesseract, output_path_for, user_tessdata_dir
 from ..pdfutil import IMAGE_EXT, PDF_EXT, SUPPORTED_EXT, natural_key
+from ..languages import by_nllb, translation_sources
 from ..layout import word_rects
 from ..translate import (
     MODELS,
@@ -50,13 +51,14 @@ from ..translate import (
     model_ready,
     ollama_running,
 )
-from .dialogs import ModelDialog, OcrDialog, SnippetDialog
+from .dialogs import LanguageDialog, ModelDialog, OcrDialog, SnippetDialog
 from .viewer import PdfView
 from .workers import (
     DocItem,
     DownloadJob,
     ExportJob,
     Job,
+    LanguageJob,
     OcrJob,
     PrepareJob,
     SnippetJob,
@@ -66,7 +68,13 @@ from .workers import (
     reveal_in_file_manager,
 )
 
-LANG_NAMES = {k: v for k, v in SOURCE_LANGS.items() if k != "auto"}
+
+def lang_name(code: str) -> str:
+    """Name of a translation source language: "rus_Cyrl" -> "Russian"."""
+    lang = by_nllb(code)
+    return SOURCE_LANGS.get(code) or (lang.name if lang else "")
+
+
 IS_MAC = sys.platform == "darwin"
 FILE_MANAGER = "Finder" if IS_MAC else ("Explorer" if sys.platform.startswith("win") else "File Manager")
 COPY_KEY = "⌘C" if IS_MAC else "Ctrl+C"
@@ -152,10 +160,7 @@ class MainWindow(QMainWindow):
         self.panel_mode.currentIndexChanged.connect(self.refresh_panel)
         top.addWidget(self.panel_mode, 1)
         self.source_lang = QComboBox()
-        for code, name in SOURCE_LANGS.items():
-            self.source_lang.addItem(("From: " + name) if code != "auto" else "From: auto-detect", code)
-        idx = self.source_lang.findData(self.settings.get("translation_source"))
-        self.source_lang.setCurrentIndex(max(0, idx))
+        self._fill_source_langs()
         self.source_lang.currentIndexChanged.connect(self._source_changed)
         top.addWidget(self.source_lang, 1)
         rv.addLayout(top)
@@ -188,6 +193,25 @@ class MainWindow(QMainWindow):
         self.setCentralWidget(split)
         self.statusBar().showMessage("Ready")
 
+    def _fill_source_langs(self) -> bool:
+        """The usual languages, plus every other one that an OCR language is installed for.
+
+        Returns False if the chosen language is no longer among them.
+        """
+        wanted = self.settings.get("translation_source")
+        more = {c: n for c, n in translation_sources(available_languages()).items() if c not in SOURCE_LANGS}
+        self.source_lang.blockSignals(True)
+        self.source_lang.clear()
+        for code, name in {**SOURCE_LANGS, **dict(sorted(more.items(), key=lambda kv: kv[1]))}.items():
+            self.source_lang.addItem(("From: " + name) if code != "auto" else "From: auto-detect", code)
+        self.source_lang.setCurrentIndex(max(0, self.source_lang.findData(wanted)))
+        self.source_lang.blockSignals(False)
+        return self.source_lang.currentData() == wanted
+
+    def _languages_changed(self) -> None:
+        if not self._fill_source_langs():
+            self._source_changed()
+
     def _build_actions(self) -> None:
         def act(text, slot, shortcut=None, checkable=False, checked=False):
             a = QAction(text, self)
@@ -206,6 +230,7 @@ class MainWindow(QMainWindow):
         self.a_remove = act("Remove from List", self.remove_current)
         self.a_reveal = act(f"Show Searchable PDF in {FILE_MANAGER}", self.reveal_current)
         self.a_ocr = act("Run OCR…", self.run_ocr, QKeySequence("Ctrl+R"))
+        self.a_languages = act("OCR Languages…", self.manage_languages)
         self.a_translate = act("Translate Whole Document", lambda: self.translate("document"), QKeySequence("Ctrl+T"))
         self.a_translate_page = act("Translate This Page", lambda: self.translate("page"), QKeySequence("Ctrl+Shift+T"))
         self.a_model = act("Translation Model…", self.choose_model)
@@ -258,7 +283,7 @@ class MainWindow(QMainWindow):
         m.addSeparator()
         m.addActions([self.a_columns, self.a_confine, self.a_reflow, self.a_link])
         m = mb.addMenu("Tools")
-        m.addAction(self.a_ocr)
+        m.addActions([self.a_ocr, self.a_languages])
         m.addSeparator()
         m.addActions([self.a_translate, self.a_translate_page, self.a_retranslate, self.a_clear_tr])
         m.addSeparator()
@@ -529,6 +554,8 @@ class MainWindow(QMainWindow):
         if item is not None:
             item.busy = ""
             self._refresh_row(item)
+        if isinstance(job, LanguageJob):
+            self._languages_changed()
         job.deleteLater()
         if not self.queue:
             self.job_box.hide()
@@ -559,6 +586,10 @@ class MainWindow(QMainWindow):
         self.a_test_tr.setEnabled(not busy)
 
     # ------------------------------------------------------------------ OCR
+    def manage_languages(self) -> None:
+        LanguageDialog(self).exec()
+        self._languages_changed()
+
     def run_ocr(self) -> None:
         if not find_tesseract():
             QMessageBox.warning(self, APP_NAME, INSTALL_HINT)
@@ -566,7 +597,9 @@ class MainWindow(QMainWindow):
         item = self.current_item()
         pending = [it for it in self.items if it.state == "needs_ocr"]
         dlg = OcrDialog(available_languages(refresh=True), self.settings, item.title if item else None, len(pending), self)
-        if dlg.exec() != OcrDialog.Accepted:
+        accepted = dlg.exec() == OcrDialog.Accepted
+        self._languages_changed()  # some may have been added from the dialog
+        if not accepted:
             return
         langs = dlg.languages()
         if not langs:
@@ -590,6 +623,8 @@ class MainWindow(QMainWindow):
         )
         job.itemStarted.connect(self._ocr_started)
         job.itemDone.connect(self._ocr_done)
+        if dlg.to_download():
+            self.enqueue(LanguageJob(dlg.to_download()))  # if it fails, the OCR job is dropped too
         self.enqueue(job)
 
     def _ocr_started(self, uid: int) -> None:
@@ -774,7 +809,7 @@ class MainWindow(QMainWindow):
         if not entries:
             self._set_panel(head + "<p style='color:gray'>No text on this page.</p>")
             return
-        langs = sorted({LANG_NAMES.get(e.get("lang"), "") for e in entries if e.get("lang")})
+        langs = sorted({lang_name(e["lang"]) for e in entries if e.get("lang")})
         if langs:
             head = head.replace("</p>", f" · translated from {', '.join(l for l in langs if l)}</p>")
         body = []

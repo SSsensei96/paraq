@@ -1,10 +1,10 @@
-"""Small dialogs: OCR options, translation model, translated selection."""
+"""Small dialogs: OCR options, OCR languages, translation model, translated selection."""
 
 from __future__ import annotations
 
 import os
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import (
     QButtonGroup,
     QCheckBox,
@@ -12,64 +12,74 @@ from PySide6.QtWidgets import (
     QDialog,
     QDialogButtonBox,
     QFileDialog,
-    QFormLayout,
+    QFrame,
     QGridLayout,
     QGroupBox,
+    QHBoxLayout,
     QLabel,
+    QLineEdit,
+    QMessageBox,
     QPlainTextEdit,
+    QProgressBar,
     QPushButton,
     QRadioButton,
+    QScrollArea,
+    QTreeWidget,
+    QTreeWidgetItem,
     QVBoxLayout,
+    QWidget,
 )
 
+from .. import tessdata
 from ..config import CORE_LANGS
+from ..languages import catalog, language_name
+from ..ocr import OcrError, available_languages
 from ..translate import MODELS
+
+
+def _megabytes(size: int) -> str:
+    return f"{max(size / 1e6, 0.1):.1f} MB" if size < 10e6 else f"{size / 1e6:.0f} MB"
 
 
 class OcrDialog(QDialog):
     def __init__(self, available: dict, settings, current_title: str | None, n_pending: int, parent=None):
         super().__init__(parent)
         self.setWindowTitle("Run OCR")
-        self.setMinimumWidth(460)
+        self.setMinimumWidth(520)
         lay = QVBoxLayout(self)
 
         box = QGroupBox("Languages in the document")
-        grid = QGridLayout(box)
-        chosen = settings.get("ocr_langs") or list(CORE_LANGS)
+        v1 = QVBoxLayout(box)
+        self.available = available
         self.checks: dict[str, QCheckBox] = {}
-        for i, (code, name) in enumerate(CORE_LANGS.items()):
-            cb = QCheckBox(name)
-            if code in available:
-                cb.setChecked(code in chosen)
-            else:
-                cb.setEnabled(False)
-                cb.setText(f"{name} (language data not installed)")
-            self.checks[code] = cb
-            grid.addWidget(cb, i // 2, i % 2)
-        others = sorted(c for c in available if c not in CORE_LANGS)
-        self.extra = QComboBox()
-        self.extra.addItem("No additional language", "")
-        for code in others:
-            self.extra.addItem(code, code)
-        extra_chosen = [c for c in chosen if c not in CORE_LANGS and c in available]
-        if extra_chosen:
-            self.extra.setCurrentIndex(self.extra.findData(extra_chosen[0]))
-        form = QFormLayout()
+        self.scroll = QScrollArea()  # a full Tesseract installation has more than 100 languages
+        self.scroll.setWidgetResizable(True)
+        self.scroll.setFrameShape(QFrame.NoFrame)
+        self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.scroll.viewport().setAutoFillBackground(False)
+        v1.addWidget(self.scroll)
+        self.download_note = QLabel()
+        self.download_note.setWordWrap(True)
+        v1.addWidget(self.download_note)
+        row = QHBoxLayout()
         self.primary = QComboBox()
-        for code, name in CORE_LANGS.items():
-            if code in available:
-                self.primary.addItem(name, code)
-        if chosen and self.primary.findData(chosen[0]) >= 0:
-            self.primary.setCurrentIndex(self.primary.findData(chosen[0]))
-        form.addRow("Main language:", self.primary)
-        if others:
-            form.addRow("Also use:", self.extra)
-        grid.addLayout(form, 2, 0, 1, 2)
+        self.primary.setSizeAdjustPolicy(QComboBox.AdjustToContents)
+        row.addWidget(QLabel("Main language:"))
+        row.addWidget(self.primary)
+        row.addStretch(1)
+        add = QPushButton("Add Languages…")
+        add.setAutoDefault(False)
+        add.clicked.connect(self._add_languages)
+        row.addWidget(add)
+        v1.addLayout(row)
         hint = QLabel("Tick only the languages that really occur: fewer languages means faster and more accurate OCR.")
         hint.setWordWrap(True)
         hint.setStyleSheet("color: gray;")
-        grid.addWidget(hint, 3, 0, 1, 2)
+        v1.addWidget(hint)
         lay.addWidget(box)
+        # A language that is not there yet is only ticked when the user asks for it.
+        chosen = [c for c in settings.get("ocr_langs") or CORE_LANGS if c in available]
+        self._list_languages(chosen, chosen[0] if chosen else "")
 
         box2 = QGroupBox("Pages")
         v2 = QVBoxLayout(box2)
@@ -117,22 +127,290 @@ class OcrDialog(QDialog):
         buttons.rejected.connect(self.reject)
         lay.addWidget(buttons)
 
+    def _list_languages(self, ticked: list[str], main: str) -> None:
+        """One checkbox per language: the four Paraq is built around, then every other installed one."""
+        others = [c for c in self.available if c not in CORE_LANGS and not c.endswith("_vert")]
+        codes = list(CORE_LANGS) + sorted(others, key=lambda c: language_name(c).lower())
+        panel = QWidget()
+        grid = QGridLayout(panel)
+        grid.setContentsMargins(0, 0, 0, 0)
+        self.checks = {}
+        for i, code in enumerate(codes):
+            cb = QCheckBox(language_name(code))
+            if code not in self.available:
+                cb.setText(f"{language_name(code)} (download, {_megabytes(tessdata.download_size([code], tessdata.default_quality()))})")
+            cb.setChecked(code in ticked)
+            cb.toggled.connect(lambda _on: self._ticks_changed())
+            self.checks[code] = cb
+            grid.addWidget(cb, i // 2, i % 2)
+        self.scroll.setWidget(panel)
+        panel.setAutoFillBackground(False)
+        rows = min(6, (len(codes) + 1) // 2)
+        self.scroll.setFixedHeight(panel.sizeHint().height() * rows // max(1, (len(codes) + 1) // 2) + 4)
+        self._ticks_changed(main)
+
+    def _ticks_changed(self, main: str = "") -> None:
+        main = main or self.primary.currentData()
+        self.primary.clear()
+        for code, cb in self.checks.items():
+            if cb.isChecked():
+                self.primary.addItem(language_name(code), code)
+        self.primary.setCurrentIndex(max(0, self.primary.findData(main)))
+        missing = self.to_download()
+        if missing:
+            size = tessdata.download_size(missing, tessdata.default_quality())
+            self.download_note.setText(f"Will be downloaded first: {', '.join(map(language_name, missing))} ({_megabytes(size)}).")
+        self.download_note.setVisible(bool(missing))
+        QTimer.singleShot(0, self.adjustSize)  # once the layout has taken in the new contents
+
+    def _add_languages(self) -> None:
+        before = set(self.available)
+        dlg = LanguageDialog(self)
+        dlg.exec()
+        ticked = [c for c, cb in self.checks.items() if cb.isChecked()]
+        self.available = available_languages()
+        # Tick what was just picked, but not the helper packs that came with it.
+        new = [c for c in dlg.added if c in self.available and c not in before]
+        self._list_languages(ticked + new, self.primary.currentData() or (new[0] if new else ""))
+
     def languages(self) -> list[str]:
         langs = [c for c, cb in self.checks.items() if cb.isChecked()]
         main = self.primary.currentData()
         if main in langs:
             langs.remove(main)
             langs.insert(0, main)
-        extra = self.extra.currentData()
-        if extra:
-            langs.append(extra)
         return langs
+
+    def to_download(self) -> list[str]:
+        """Ticked languages that are not installed yet."""
+        return [c for c, cb in self.checks.items() if cb.isChecked() and c not in self.available]
 
     def mode(self) -> str:
         return "force" if self.force.isChecked() else "auto"
 
     def all_documents(self) -> bool:
         return self.all_docs.isChecked()
+
+
+class LanguageDialog(QDialog):
+    """Download, add and remove OCR languages. Works while another job is running."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("OCR languages")
+        self.resize(640, 620)
+        self.added: list[str] = []  # what the user picked in this window
+        self.job = None
+        lay = QVBoxLayout(self)
+        text = QLabel(
+            "Tick the languages you need and download them once; after that they work without internet. "
+            "They come from the Tesseract project's official collection."
+        )
+        text.setWordWrap(True)
+        lay.addWidget(text)
+
+        top = QHBoxLayout()
+        self.filter = QLineEdit()
+        self.filter.setPlaceholderText("Find a language")
+        self.filter.setClearButtonEnabled(True)
+        self.filter.textChanged.connect(self._apply_filter)
+        top.addWidget(self.filter, 1)
+        self.quality = QComboBox()
+        for key, name in tessdata.QUALITIES.items():
+            self.quality.addItem(name, key)
+        self.quality.setCurrentIndex(self.quality.findData(tessdata.default_quality()))
+        self.quality.currentIndexChanged.connect(lambda _i: self._fill())
+        top.addWidget(self.quality)
+        lay.addLayout(top)
+
+        self.tree = QTreeWidget()
+        self.tree.setHeaderLabels(["Language", "Code", "Download", "Version"])
+        self.tree.setRootIsDecorated(True)
+        self.tree.setUniformRowHeights(True)
+        self.tree.header().setStretchLastSection(True)
+        self.tree.itemChanged.connect(lambda _item, _col: self._update_buttons())
+        self.tree.itemSelectionChanged.connect(self._update_buttons)
+        lay.addWidget(self.tree, 1)
+
+        self.progress = QWidget()
+        row = QHBoxLayout(self.progress)
+        row.setContentsMargins(0, 0, 0, 0)
+        self.progress_label = QLabel()
+        self.progress_bar = QProgressBar()
+        self.progress_bar.setTextVisible(False)
+        self.progress_bar.setRange(0, 1000)
+        self.cancel = QPushButton("Cancel")
+        self.cancel.clicked.connect(lambda: self.job and self.job.cancel.set())
+        row.addWidget(self.progress_label)
+        row.addWidget(self.progress_bar, 1)
+        row.addWidget(self.cancel)
+        self.progress.hide()
+        lay.addWidget(self.progress)
+
+        bottom = QHBoxLayout()
+        self.b_file = QPushButton("Add From File…")
+        self.b_file.setToolTip("Use a .traineddata file you got elsewhere, such as one trained for an old orthography")
+        self.b_file.clicked.connect(self._add_file)
+        self.b_remove = QPushButton("Remove")
+        self.b_remove.clicked.connect(self._remove)
+        self.b_download = QPushButton("Download")
+        self.b_download.clicked.connect(self._download)
+        self.b_close = QPushButton("Close")
+        self.b_close.clicked.connect(self.accept)
+        for b in (self.b_file, self.b_remove, self.b_download, self.b_close):
+            b.setAutoDefault(False)
+        bottom.addWidget(self.b_file)
+        bottom.addWidget(self.b_remove)
+        bottom.addStretch(1)
+        bottom.addWidget(self.b_download)
+        bottom.addWidget(self.b_close)
+        lay.addLayout(bottom)
+        self._fill()
+        self.filter.setFocus()
+
+    # ---------------------------------------------------------------- list
+    def _fill(self) -> None:
+        quality = self.quality.currentData()
+        ticked = set(self._ticked())
+        installed = available_languages()
+        listed = {c: l for c, l in catalog().items() if not c.endswith("_vert") or c in installed}
+        groups: dict[str, list[tuple[str, str]]] = {"Installed": [], "Languages": [], "Whole scripts": []}
+        for code in set(listed) | set(installed):
+            if code in installed:
+                group = "Installed"
+            else:
+                group = "Whole scripts" if listed[code].whole_script else "Languages"
+            groups[group].append((language_name(code), code))
+        self.tree.blockSignals(True)
+        self.tree.clear()
+        for title, rows in groups.items():
+            head = QTreeWidgetItem(self.tree, [f"{title} ({len(rows)})"])
+            head.setFirstColumnSpanned(True)
+            head.setFlags(Qt.ItemIsEnabled)
+            for name, code in sorted(rows, key=lambda r: r[0].lower()):
+                have = tessdata.installed_quality(code)
+                version = {"best": "Accurate", "fast": "Fast", "other": "Other"}.get(have, "")
+                size = _megabytes(tessdata.download_size([code], quality)) if code in listed and have != quality else ""
+                item = QTreeWidgetItem(head, [name, code, size, version])
+                item.setData(0, Qt.UserRole, code)
+                item.setTextAlignment(2, Qt.AlignRight | Qt.AlignVCenter)
+                if size:  # not here yet, or here in the other quality
+                    item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
+                    item.setCheckState(0, Qt.Checked if code in ticked else Qt.Unchecked)
+            head.setExpanded(title != "Whole scripts")
+        self.tree.blockSignals(False)
+        for col, width in enumerate((280, 120, 90)):
+            self.tree.setColumnWidth(col, width)
+        self._apply_filter()
+        self._update_buttons()
+
+    def _items(self):
+        for g in range(self.tree.topLevelItemCount()):
+            head = self.tree.topLevelItem(g)
+            for i in range(head.childCount()):
+                yield head, head.child(i)
+
+    def _ticked(self) -> list[str]:
+        return [
+            it.data(0, Qt.UserRole) for _h, it in self._items()
+            if it.flags() & Qt.ItemIsUserCheckable and it.checkState(0) == Qt.Checked
+        ]
+
+    def _selected(self) -> str:
+        items = self.tree.selectedItems()
+        return (items[0].data(0, Qt.UserRole) or "") if items else ""
+
+    def _apply_filter(self) -> None:
+        words = self.filter.text().lower().split()
+        found: dict[int, int] = {}
+        for head, it in self._items():
+            hit = all(w in it.text(0).lower() or it.text(1).lower().startswith(w) for w in words)
+            it.setHidden(not hit)
+            g = self.tree.indexOfTopLevelItem(head)
+            found[g] = found.get(g, 0) + hit
+        for g in range(self.tree.topLevelItemCount()):
+            head = self.tree.topLevelItem(g)
+            head.setHidden(not found.get(g))
+            if words:
+                head.setExpanded(True)
+
+    def _update_buttons(self) -> None:
+        busy = self.job is not None
+        codes = self._ticked()
+        if codes:
+            size = tessdata.download_size(codes, self.quality.currentData())
+            self.b_download.setText(f"Download {len(codes)} ({_megabytes(size)})")
+        else:
+            self.b_download.setText("Download")
+        self.b_download.setEnabled(bool(codes) and not busy)
+        self.b_remove.setEnabled(not busy and tessdata.is_removable(self._selected()))
+        self.b_file.setEnabled(not busy)
+        self.quality.setEnabled(not busy)
+        self.tree.setEnabled(not busy)
+
+    # ------------------------------------------------------------- actions
+    def _download(self) -> None:
+        from .workers import LanguageJob
+
+        codes = self._ticked()
+        self.job = LanguageJob(codes, self.quality.currentData(), self)
+        self.job.progress.connect(self._show_progress)
+        self.job.failed.connect(lambda message: QMessageBox.warning(self, "OCR languages", message))
+        self.job.finished.connect(lambda: self._finished(codes))
+        self.progress_label.setText("Connecting…")
+        self.progress_bar.setValue(0)
+        self.progress.show()
+        self._update_buttons()
+        self.job.start()
+
+    def _show_progress(self, stage: str, done: float, total: float) -> None:
+        self.progress_label.setText(f"{stage}: {done / 1e6:.0f} of {total / 1e6:.0f} MB")
+        self.progress_bar.setValue(int(1000 * done / max(total, 1)))
+
+    def _finished(self, codes: list[str]) -> None:
+        self.job.deleteLater()
+        self.job = None
+        self.progress.hide()
+        self.added += [c for c in codes if c in available_languages() and c not in self.added]
+        self._fill()
+
+    def _add_file(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(self, "Add a language file", "", "Tesseract language data (*.traineddata)")
+        if not path:
+            return
+        code = tessdata.code_for_file(path)
+        if code in available_languages():
+            answer = QMessageBox.question(
+                self, "OCR languages", f"{language_name(code)} ({code}) is already installed. Use this file instead?",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
+            )
+            if answer != QMessageBox.Yes:
+                return
+        try:
+            self.added.append(tessdata.install_file(path))
+        except OcrError as e:
+            QMessageBox.warning(self, "OCR languages", str(e))
+        self._fill()
+
+    def _remove(self) -> None:
+        code = self._selected()
+        answer = QMessageBox.question(
+            self, "OCR languages", f"Remove {language_name(code)} from this computer?",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
+        )
+        if answer != QMessageBox.Yes:
+            return
+        try:
+            tessdata.remove(code)
+        except OcrError as e:
+            QMessageBox.warning(self, "OCR languages", str(e))
+        self._fill()
+
+    def done(self, result: int) -> None:
+        if self.job is not None:  # closing the window cancels the download
+            self.job.cancel.set()
+            self.job.wait()
+        super().done(result)
 
 
 class ModelDialog(QDialog):

@@ -24,6 +24,8 @@ import time
 from pathlib import Path
 
 from .config import data_dir
+from .languages import by_nllb
+from .scripts import script_counts, script_of
 
 # Progress bars from the downloader write to stderr, which does not exist in a
 # windowed app (packaged Mac app, pythonw on Windows) and made downloads crash.
@@ -114,7 +116,8 @@ def recommended_model() -> str:
 SPM_REPO = "facebook/nllb-200-distilled-600M"
 SPM_FILE = "sentencepiece.bpe.model"
 
-# NLLB code -> name, for the "translate from" menu.
+# NLLB code -> name, for the "translate from" menu. The window adds the languages an OCR
+# pack is installed for (languages.translation_sources).
 SOURCE_LANGS = {
     "auto": "Detect automatically",
     "rus_Cyrl": "Russian",
@@ -138,6 +141,8 @@ class TranslationError(RuntimeError):
 # ---------------------------------------------------------------------------
 
 _KAZ = set("әғқңөұүһӘҒҚҢӨҰҮҺ")
+_UKR = set("їєґЇЄҐ")
+_NOT_UKR = set("ыэъёѣЫЭЪЁѢ")
 _TUR = set("ğışİĞŞ")
 _TUR_SOFT = set("çöüÇÖÜ")
 _TUR_WORDS = {"ve", "bir", "bu", "için", "ile", "de", "da", "olarak", "olan", "gibi", "daha", "çok", "ama", "ne", "en"}
@@ -152,7 +157,11 @@ def detect_language(text: str) -> str | None:
         return None
     if cyr >= lat:
         kaz = sum(1 for c in text if c in _KAZ)
-        return "kaz_Cyrl" if kaz / cyr > 0.015 else "rus_Cyrl"
+        if kaz / cyr > 0.015:
+            return "kaz_Cyrl"
+        # Pre-1918 Russian has і too, but hardly a line of it goes without ъ, ы or ѣ.
+        ukr = any(c in _UKR for c in text) or text.count("і") / cyr > 0.02
+        return "ukr_Cyrl" if ukr and not any(c in _NOT_UKR for c in text) else "rus_Cyrl"
     hard = sum(1 for c in text if c in _TUR)
     soft = sum(1 for c in text if c in _TUR_SOFT)
     words = re.findall(r"[^\W\d_]+", text.lower())
@@ -183,7 +192,19 @@ _ABBR = {
     "mr", "mrs", "dr", "prof", "vs", "etc", "e.g", "i.e", "p", "pp", "vol", "no", "ibid", "cf", "st", "fig",
     "ed", "eds", "bkz", "vb", "s", "yy",
 }
-_split_re = re.compile(r"(?<=[.!?…])([»”\")\]]*)(\s+)(?=[«“\"(\[]?[A-ZА-ЯЁӘҒҚҢӨҰҮҺІÇĞİÖŞÜ0-9])")
+_split_re = re.compile(
+    r"(?<=[.!?…؟۔।])([»”\")\]]*)(\s+)(?=\S)"  # a new sentence must also start like one, see below
+    r"|(?<=[。！？])([」』”）]*)\s*(?=\S)"  # Chinese and Japanese
+)
+
+
+def _starts_sentence(text: str, pos: int) -> bool:
+    """A capital letter, a number, or a letter of a script without capitals (Arabic, Georgian, Hindi ...)."""
+    if text[pos] in "«“\"([" and pos + 1 < len(text):
+        pos += 1
+    c = text[pos]
+    # Georgian has capitals in Unicode, but ordinary text is written without them.
+    return c.isupper() or c.isdecimal() or (c.isalpha() and (c.upper() == c.lower() or script_of(c) == "Geor"))
 
 
 def split_sentence_spans(text: str) -> list[tuple[int, int]]:
@@ -192,7 +213,12 @@ def split_sentence_spans(text: str) -> list[tuple[int, int]]:
     start = len(text) - len(text.lstrip())
     spans: list[tuple[int, int]] = []
     for m in _split_re.finditer(text):
-        end = m.end(1)
+        if m.group(3) is not None:
+            end = m.end(3)
+        elif _starts_sentence(text, m.end()):
+            end = m.end(1)
+        else:
+            continue
         piece = text[start:end]
         words = piece.rstrip("»”\")]").split()
         last = words[-1] if words else ""
@@ -263,6 +289,9 @@ def align_groups(src_lens: list[int], en_lens: list[int]) -> list[tuple[int, int
     return [tuple(g) for g in merged]  # type: ignore[misc]
 
 
+_SCRIPT_PARTS = {"Hans": ("Hani",), "Hant": ("Hani",), "Jpan": ("Jpan", "Hani")}
+
+
 def paragraph_language(para: str, source: str = "auto") -> str | None:
     """Language code to translate this paragraph from, or None to leave it as it is."""
     if sum(c.isalpha() for c in para) < 2:
@@ -271,10 +300,10 @@ def paragraph_language(para: str, source: str = "auto") -> str | None:
         return detect_language(para)
     # A fixed source language still skips paragraphs written in the other script
     # (e.g. an English abstract inside a Russian article).
-    cyr = sum(1 for c in para if "\u0400" <= c <= "\u052f")
-    lat = sum(1 for c in para if c.isalpha() and c < "\u0250")
-    same_script = (cyr >= lat) == source.endswith("_Cyrl")
-    return source if same_script else None
+    counts = script_counts(para)
+    total = sum(counts.values())
+    own = sum(counts[s] for s in _SCRIPT_PARTS.get(source[-4:], (source[-4:],)))
+    return source if own >= 0.5 * total else None
 
 
 # ---------------------------------------------------------------------------
@@ -548,6 +577,14 @@ OLLAMA_LANGS = {  # NLLB code -> (ISO code, name) as TranslateGemma expects them
     "fra_Latn": ("fr", "French"),
 }
 
+
+def _ollama_lang(code: str) -> tuple[str, str]:
+    if code in OLLAMA_LANGS:
+        return OLLAMA_LANGS[code]
+    lang = by_nllb(code)
+    return (lang.iso, lang.name.split(" (")[0]) if lang and lang.iso else ("ru", "Russian")
+
+
 if sys.platform == "darwin":
     OLLAMA_HINT = (
         "TranslateGemma runs in the free Ollama app, which is not installed or not running.\n\n"
@@ -763,7 +800,7 @@ class OllamaTranslator(BaseTranslator):
     def _ask(self, text: str, lang: str, strict: bool = False) -> str:
         """One request. strict: discourage repetition and add a little randomness - used after
         the model looped, because at temperature 0 the same request loops the same way again."""
-        code, name = OLLAMA_LANGS.get(lang, ("ru", "Russian"))
+        code, name = _ollama_lang(lang)
         options = {"temperature": 0, "num_ctx": 4096, "num_predict": 200 + 2 * len(text)}
         if strict:
             options.update(temperature=0.3, top_p=0.9, repeat_penalty=1.25, repeat_last_n=128)

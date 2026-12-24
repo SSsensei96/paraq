@@ -15,6 +15,7 @@ import pymupdf
 from PySide6.QtCore import QThread, Signal
 
 from .. import export as exporter
+from .. import tessdata
 from ..config import data_dir
 from ..ocr import Cancelled, OcrError, analyze_document, output_path_for, pages_to_ocr, process_document
 from ..pdfutil import FITZ_LOCK, PDF_EXT, open_as_pdf, page_layout
@@ -210,6 +211,19 @@ class OcrJob(Job):
                     "words": res.words,
                 },
             )
+
+
+class LanguageJob(Job):
+    """Download OCR languages into Paraq's folder."""
+
+    label = "Downloading OCR languages"
+
+    def __init__(self, codes: list[str], quality: str = "", parent=None):
+        super().__init__(parent)
+        self.codes, self.quality = codes, quality
+
+    def work(self) -> None:
+        tessdata.install(self.codes, self.quality, self.report, self.cancel)
 
 
 class DownloadJob(Job):

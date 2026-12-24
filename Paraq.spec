@@ -44,7 +44,7 @@ app = BUNDLE(
     bundle_identifier="local.paraq.app",
     info_plist={
         "CFBundleDisplayName": "Paraq",
-        "CFBundleShortVersionString": "0.5.0",
+        "CFBundleShortVersionString": "0.6.0",
         "NSHighResolutionCapable": True,
         "LSMinimumSystemVersion": "12.0",
         "CFBundleDocumentTypes": [
